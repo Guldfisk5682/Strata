@@ -211,6 +211,42 @@ float* q4s_tl_aligned_xt(size_t floats) {
     return reinterpret_cast<float*>(p);
 }
 
+#if STRATA_Q4S_X86
+bool q4s_cpu_exact_fp32() {
+    static const bool ex = [] {
+        const char* v = std::getenv("STRATA_Q4S_CPU_EXACT");
+        if (v != nullptr && v[0] == '1') return true;
+        const char* ex_all = std::getenv("STRATA_Q4S_EXACT");
+        return ex_all != nullptr && ex_all[0] == '1';
+    }();
+    return ex;
+}
+
+bool q4s_use_q8_fast(int isa, int code) {
+    return isa == 2 && !q4s_cpu_exact_fp32() && (code == 7 || code == 3 || code == 4);
+}
+
+q4s::Q4sQ8Group64* q4s_tl_q8_buf(size_t groups) {
+    thread_local std::vector<uint8_t> raw;
+    const size_t need = groups * sizeof(q4s::Q4sQ8Group64) + 64;
+    if (raw.size() < need) raw.resize(need);
+    uintptr_t p = reinterpret_cast<uintptr_t>(raw.data());
+    p = (p + 63ull) & ~63ull;
+    return reinterpret_cast<q4s::Q4sQ8Group64*>(p);
+}
+
+void q4s_quantize_batch_q8(const void* const* act_ptrs, int t0, int bnt, int K,
+                           const q4s::Q4sQ8Group64** xq_ptrs) {
+    const size_t ng = static_cast<size_t>(K >> 6);
+    q4s::Q4sQ8Group64* buf = q4s_tl_q8_buf(static_cast<size_t>(bnt) * ng);
+    for (int t = 0; t < bnt; ++t) {
+        q4s::Q4sQ8Group64* dst = buf + static_cast<size_t>(t) * ng;
+        q4s::avx2_quantize_q8_64(static_cast<const float*>(act_ptrs[t0 + t]), K, dst);
+        xq_ptrs[t] = dst;
+    }
+}
+#endif
+
 void q4s_dot_rows_batch(int code, const uint8_t* wbase, int r0, int r1, int K,
                         const float* const* x_ptrs, const float* const* x_t_ptrs, int nt, int isa,
                         float* out_base, int out_stride, int out_row_base) {
@@ -271,13 +307,25 @@ void q4s_transpose_batch(const void* const* act_ptrs, int t0, int bnt, int K, in
 const char* q4s_cpu_isa_name() {
     switch (q4s_active_isa()) {
     case 3: return "AVX-512";
-    case 2: return "AVX2+FMA+F16C";
+    case 2:
+#if STRATA_Q4S_X86
+        if (!q4s_cpu_exact_fp32()) {
+            return cpu_avxvnni_ok() ? "AVX2+AVX-VNNI (Q8 S2_E8P/S3_K/S4_K)" : "AVX2+FMA+F16C (Q8 S2_E8P/S3_K/S4_K)";
+        }
+#endif
+        return "AVX2+FMA+F16C";
     case 1: return "NEON";
     default: return "scalar";
     }
 }
 
 void q4s_rotate_act(const float* x, float* dst, int64_t n) {
+#if STRATA_Q4S_X86
+    if (q4s_active_isa() >= 2 && (n & 127) == 0) {
+        q4s::avx2_fwht128(x, dst, (int) n);
+        return;
+    }
+#endif
     strata::q4lite::cpu::fwht128(x, dst, (int) n);
 }
 
@@ -292,6 +340,42 @@ void q4s_gu_rows(const NativeFmt& f, const strata::core::Q4sBlobHeader& hdr, con
 
     alignas(64) float g_buf[16 * 64];
     alignas(64) float u_buf[16 * 64];
+
+#if STRATA_Q4S_X86
+    if (q4s_use_q8_fast(isa, hdr.gu_code)) {
+        const bool vnni = cpu_avxvnni_ok();
+        const int nsb = D >> 8;
+        const auto& tab = q4s_tables();
+        for (int t0 = 0; t0 < nt; t0 += 16) {
+            const int bnt = (std::min)(16, nt - t0);
+            const q4s::Q4sQ8Group64* xq_ptrs[16];
+            q4s_quantize_batch_q8(act_rot, t0, bnt, D, xq_ptrs);
+
+            for (int c0 = r0; c0 < r1; c0 += 64) {
+                const int c1 = (std::min)(r1, c0 + 64);
+                const int nrows = c1 - c0;
+                q4s::avx2_dot_rows_q8(hdr.gu_code, w_gu, c0, c1, nsb, xq_ptrs, bnt, tab, g_buf, nrows, c0, vnni);
+                q4s::avx2_dot_rows_q8(hdr.gu_code, w_gu, I + c0, I + c1, nsb, xq_ptrs, bnt, tab, u_buf, nrows, I + c0, vnni);
+                for (int t = 0; t < bnt; ++t) {
+                    float* dst = ff[t0 + t];
+                    const float* gt = g_buf + static_cast<size_t>(t) * nrows;
+                    const float* ut = u_buf + static_cast<size_t>(t) * nrows;
+                    if (has_sxd) {
+                        for (int r = c0; r < c1; ++r) {
+                            const uint16_t h16 = static_cast<uint16_t>(sxd[2 * r] | (sxd[2 * r + 1] << 8));
+                            dst[r] = strata::q4lite::q4_swiglu(gt[r - c0], ut[r - c0], 0.0f, 0) /
+                                     strata::q4lite::cpu::half_to_float(h16);
+                        }
+                    } else {
+                        for (int r = c0; r < c1; ++r)
+                            dst[r] = strata::q4lite::q4_swiglu(gt[r - c0], ut[r - c0], 0.0f, 0);
+                    }
+                }
+            }
+        }
+        return;
+    }
+#endif
 
     for (int t0 = 0; t0 < nt; t0 += 16) {
         const int bnt = (std::min)(16, nt - t0);
@@ -331,6 +415,29 @@ void q4s_down_rows(const NativeFmt& f, const strata::core::Q4sBlobHeader& hdr, c
     const int isa = q4s_active_isa();
 
     alignas(64) float o_buf[16 * 64];
+
+#if STRATA_Q4S_X86
+    if (q4s_use_q8_fast(isa, hdr.dn_code)) {
+        const bool vnni = cpu_avxvnni_ok();
+        const int nsb = I >> 8;
+        const auto& tab = q4s_tables();
+        for (int t0 = 0; t0 < nt; t0 += 16) {
+            const int bnt = (std::min)(16, nt - t0);
+            const q4s::Q4sQ8Group64* xq_ptrs[16];
+            q4s_quantize_batch_q8(h_rot, t0, bnt, I, xq_ptrs);
+
+            for (int c0 = r0; c0 < r1; c0 += 64) {
+                const int c1 = (std::min)(r1, c0 + 64);
+                const int nrows = c1 - c0;
+                q4s::avx2_dot_rows_q8(hdr.dn_code, w_dn, c0, c1, nsb, xq_ptrs, bnt, tab, o_buf, nrows, c0, vnni);
+                for (int t = 0; t < bnt; ++t)
+                    std::memcpy(out[t0 + t] + c0, o_buf + static_cast<size_t>(t) * nrows,
+                                static_cast<size_t>(nrows) * sizeof(float));
+            }
+        }
+        return;
+    }
+#endif
 
     for (int t0 = 0; t0 < nt; t0 += 16) {
         const int bnt = (std::min)(16, nt - t0);
